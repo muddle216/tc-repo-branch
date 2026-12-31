@@ -61,14 +61,34 @@ Total Commander 内容插件（WDX）：在文件列表里加自定义列，显�
 powershell -ExecutionPolicy Bypass -File .\install-columns.ps1
 ```
 
-它会往 `wincmd.ini` 的 `[CustomFields]` 里写一个名为「仓库信息」的列集合（Branch / 类型 / RemoteUrl / 仓库根 四列，列宽已配好），完成后在 TC 面板右键 → 自定义列里直接选它，或命令框输入 `cm_SrcCustomView2`。
+一次写入两套列集合到 `wincmd.ini` 的 `[CustomFields]`，在 TC 面板右键 → 自定义列里直接选，或命令框输入对应命令：
+
+| 集合 | 索引 | 命令 | 列 |
+|---|---|---|---|
+| 仓库信息 | 2 | `cm_SrcCustomView2` | 分支 / 类型 / Remote URL / 仓库根 |
+| 仓库信息(完整) | 3 | `cm_SrcCustomView3` | 大小 / 修改日期 / 属性 + 上面四列（等于 full 视图加仓库信息） |
+
+「完整」那套里的 大小/修改日期/属性 用的是 TC 内置 `tc` 插件的字段，字段名是从 TC 自己的「选择插件字段」对话框里读出来的，实测在 TC 11.58 生效：
+
+- `[=tc.size]` → `20,511` / `<DIR>`
+- `[=tc.writedate]` → `2026/06/12 21:53`
+- `[=tc.attributestr]` → `-a--` / `--h-`
+
+`tc` 插件完整字段名（同一对话框读到的，可用于自己拼列）：
+`fullname` `name` `ext` `dosname` `comment` `path` `size` `creationdate` `creationtime`
+`writedate` `writetime` `accessdate` `accesstime` `attributes` `attributestr`
+`archive` `read only` `hidden` `system` `directory` `compressed` `encrypted`
+`versionstring` `versionnr` `file type` `random number` `path length`
+`case sensitive name` `case sensitive in folder` `ZoneId` `HostUrl` `ReferrerUrl`
+
+（注意 `attributes` 是数字位掩码，想在列里看 `-a--` 这种字符串要用 `attributestr`。）
 
 - 写之前自动备份 `wincmd.ini.bak-yyyyMMdd-HHmmss`；写完回读校验，不一致自动回滚。
 - 保留 ini 原编码（UTF-16LE / UTF-8 / 系统 ANSI 自动识别）。
 - 幂等：重复运行只更新同名集合，不会堆重复列。
 - **必须先退出 TC**（TC 退出时会整体重写 ini，会把改动覆盖掉），脚本检测到 TC 在跑会直接拒绝。
-- `-DryRun` 只看会写什么；`-Restore` 从最近的备份还原。
-- 你原有的列集合不会被改动，脚本只追加/更新自己那一套。
+- `-Only 简版` / `-Only 完整` 只写一套；`-DryRun` 只看会写什么；`-Restore` 从最近备份还原。
+- 你原有的列集合不会被改动，脚本只追加/更新自己那几套。
 
 想手工加列：面板上右键列头 → 配置自定义列 → 新建 → 添加列 → 内容插件字段里选 `TCRepoBranch` → `Branch`。
 
