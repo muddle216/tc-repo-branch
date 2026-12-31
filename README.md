@@ -142,7 +142,9 @@ OptionsN  = -1|1      （第一位：对齐方式 -1 = 默认；第二位：1 = 
 - **并发去重**：同一个仓库根同时被多个 TC 线程请求时，只有一个线程真正跑 `svn.exe`，其余等待或拿占位值（`g_roots` 内 `busy` 标记 + 条件变量）。
 - 单次 `svn.exe` 硬超时 4 秒，超时即终止子进程，避免拖死列表。
 - 空结果（非仓库 / svn 失败）5 分钟后允许重试，不会把一次临时故障永久固化。
-- 缓存上限 5000 个目录 / 5000 个仓库根，超过则整体清空重建。
+- 缓存上限 20000 个目录（`kMaxDirs`），超过则整体清空重建。
+
+> 缓存的存储位置、键的规范化、锁的种类、失效规则见下文「缓存存储设计」。
 
 实测（本机，`_perf\wc` 一个 SVN 工作副本目录）：
 
@@ -151,6 +153,75 @@ OptionsN  = -1|1      （第一位：对齐方式 -1 = 默认；第二位：1 = 
 | 单目录 1 个文件 × 4 字段 | 约 90 ms（含一次 `svn info`） |
 | 单目录 50 个文件 × 4 字段 | 约 112 ms（`svn info` 只跑 1 次） |
 | 50 个文件 × 4 字段 × 8 线程并发 | `svn.exe` 启动 **1** 次（用 `TCREPOBRANCH_TRACE` 计数核实） |
+
+## 缓存存储设计
+
+### 现状（代码实际做法）
+
+**存在哪：** 进程内堆内存，插件 DLL 里的函数内 `static` 变量——
+
+- `Dirs()`：`static std::unordered_map<std::wstring, DirMark>`，key = `ToLower(目录全路径)`，value = `{kind, root, stamp}`（`root` 是宽字符串副本）。
+- `Roots()`：`static std::unordered_map<std::wstring, RootEntry>`，key = `ToLower(仓库根)`，value = `{kind, root, branch, remoteUrl, busy, stamp}`。
+
+不落盘、不跨进程、不跨 32/64 位；TC 进程退出即丢，下次开 TC 全部重算。
+
+**锁：** 一把全局**非递归独占互斥锁**（`static std::mutex`，`Mu()`），所有线程在“查表/写表”上串行；临界区只覆盖哈希查找与插入，`svn`/读文件的系统调用都在锁外。等别人算完用 `static std::condition_variable`（`Cv()`）+ `std::unique_lock`，`wait_for` 最多 8 s、重试 3 次。没有读写锁、没有分片。
+
+**失效：** `stamp` = `GetTickCount64()`；空结果 300 s 后可重算；`busy` 超 60 s 视为遗弃；`kMaxDirs` = 20000 超限整体清空。
+
+### 已知的缺口（都能改进）
+
+1. **逐级向上是每次冷路径都重走**：`DetectRepo()` 从当前目录一层层 `GetFileAttributesW` 到根。缓存只省了“问过的目录”，没省“新目录要走完深度”。
+2. **没有逐级继承**：子目录若自己没有 `.svn`/`.git`，结果必然等于父目录，本可直接继承父的缓存。
+3. **没有持久化**：每次开 TC 每个仓库根都要重跑一次 `svn info`。
+4. **没有读写锁/分片**：8 线程时所有查表串行。
+5. `DirMark` 存了 `root` 字符串副本，目录多时内存翻倍（可只存 rootId）。
+
+### 建议的目标结构
+
+```
+L0  dir  -> { rootId | NONE, stamp }          // 继承式，只存 id 不存串
+L1  root -> { kind, branch, remoteUrl, stamp } // 每个仓库根一份
+L2  (可选) 磁盘快照：%LOCALAPPDATA%\TCRepoBranch\cache.bin
+```
+
+**继承式解析**（替代逐级向上）：
+
+```
+Mark(dir):
+    key = Normalize(dir)
+    命中 -> 返回
+    own = 只看自己这一层有没有 .svn / .git      // 最多 2 次 syscall
+    if own: mark = 自己
+    else:   mark = Mark(ParentDir(key))         // 父已缓存则 O(1)
+    写入 map[key] = mark
+```
+
+冷启动 N 个目录、深度 d：成本 N×2 次 syscall（每目录问一次），而不是 N×d；热路径仍是 1 次哈希。**注意必须保留“先看自己这一层”**——Git 允许嵌套仓库/submodule，跳过自检会把子仓库错认成父仓库。
+
+**键规范化（容易漏的一环）**：`\\?\` 长路径前缀、UNC、8.3 短名、`subst` 盘符、junction/symlink、大小写、末尾分隔符、`C:` 与 `C:\` 都应收敛成同一个 key。
+
+**并发方案对比**
+
+| 方案 | 适用 | 风险 | 门槛 |
+|---|---|---|---|
+| 单 mutex（现状） | 单线程 / 低并发 | 高并发下查表串行 | 无 |
+| 分片 mutex（按 key 哈希 N 桶） | 中等并发 | 跨片一致性要自己保证 | 低 |
+| 读写锁（`shared_mutex` / SRWLOCK） | 读多写少（本场景典型） | 计算期间的写升级 | 低 |
+| 每个仓库根一把锁 | 极高并发 | 锁表管理、死锁 | 中 |
+
+**持久化方案对比**
+
+| 方案 | 落点 | 失效依据 | 风险 |
+|---|---|---|---|
+| 不持久化（现状） | — | — | 每次开 TC 每根一次 `svn info` |
+| 单文件快照 | `%LOCALAPPDATA%\TCRepoBranch\cache.bin` | 文件头存 DLL 版本 + 每条存根上 `.svn`/`.git` 的 mtime + 全局 TTL | 写坏要靠临时文件 + 原子替换 |
+| 每根一文件 | 同上，按路径哈希命名 | 同上 | 小文件多 |
+| 写进 TC 的 ini | `wincmd.ini` | 同上 | 侵入 TC 配置，不建议 |
+
+**淘汰策略**：整体清空（现状，简单但会抖动）/ LRU / 后台按 TTL 清扫。
+
+**观测**：trace 里应分别计数 `own-probe`、`inherit-hit`、`root-compute`，才能证明“每目录只问一次、每根只算一次”。
 
 ## 诊断开关（环境变量）
 
