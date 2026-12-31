@@ -50,6 +50,11 @@ Total Commander 内容插件（WDX）：在文件列表里加自定义列，显�
 2. TC：配置 → 选项 → 插件 → 内容插件 → 配置 → 添加，选中 `TCRepoBranch.wdx`。
 3. 64 位 TC 会自动找同目录下改名加 `64` 的那个文件，无需再添加一次。
 
+> **手改 ini 注册时的坑（实测 TC 11.58）**：`[ContentPlugins]` 的编号必须**从 0 连续**开始——
+> `0=<wdx 全路径>`、`0_detect=`（无 detect string 就留空）、`0_flags=0`、`0_date=<DLL 修改时间的 unix 秒>`。
+> 如果从 `1=` 开始（0 缺失），TC 读到断档就停止枚举，插件不会被加载，自定义列里表现为全部显示 `<?>`。
+> 另外 64 位 TC 的 ini 里也有一个空的 `[ContentPlugins64]` 段，实测注册写在 `[ContentPlugins]` 即可生效。
+
 ### 一键配好列（不用一列一列点）
 
 ```powershell
