@@ -55,24 +55,60 @@ Total Commander 内容插件（WDX）：在文件列表里加自定义列，显�
 > 如果从 `1=` 开始（0 缺失），TC 读到断档就停止枚举，插件不会被加载，自定义列里表现为全部显示 `<?>`。
 > 另外 64 位 TC 的 ini 里也有一个空的 `[ContentPlugins64]` 段，实测注册写在 `[ContentPlugins]` 即可生效。
 
-### 一键配好列（不用一列一列点）
+## 配置自定义列（手工操作，全步骤）
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install-columns.ps1
-```
+插件装好之后，列需要你自己在 TC 里加——**本仓库不改动你的 `wincmd.ini`**，所有值都写在下面，照着填即可。
 
-一次写入两套列集合到 `wincmd.ini` 的 `[CustomFields]`，在 TC 面板右键 → 自定义列里直接选，或命令框输入对应命令：
+想直接跳到结果：`cm_SrcCustomView2`（仓库信息）、`cm_SrcCustomView3`（仓库信息(完整)）。这两套是写好之后的成品样子，作为参照。
 
-| 集合 | 索引 | 命令 | 列 |
+### 步骤
+
+1. 在文件列表**列头**上右键 → `Configure this custom columns view...`（改当前视图）
+   或者 `Configure custom columns...`（打开统一管理界面，可以新建/改名/删除多套）。
+2. 在对话框里**新建**一套（`Add`），先把标题改掉（`Titles` 那一行，例如 `仓库信息`）——标题决定它在列头右键菜单里叫什么。
+3. 点 `Add column` 逐列添加。每一列三样东西：
+   - **字段**：点该列右侧的 `[+]` → 弹出 `Choose plugin property` → 左栏选插件（`tcrepobranch` 或 `tc`）→ 右栏选字段名；
+   - **列标题**：直接双击列头文字改；
+   - **宽度**：拖列边界，或在宽度框里填数字（负数 = 右对齐）。
+4. 加完确定，回到面板切到这套视图。
+
+### 参数取值（照抄即可）
+
+**套 A「仓库信息」**（4 列，纯本插件）
+
+| 顺序 | 字段 | 列标题 | 宽度 |
 |---|---|---|---|
-| 仓库信息 | 2 | `cm_SrcCustomView2` | 分支 / 类型 / Remote URL / 仓库根 |
-| 仓库信息(完整) | 3 | `cm_SrcCustomView3` | 大小 / 修改日期 / 属性 + 上面四列（等于 full 视图加仓库信息） |
+| 1 | `[=tcrepobranch.Branch]` | 分支 | 90 |
+| 2 | `[=tcrepobranch.RepoType]` | 类型 | 60 |
+| 3 | `[=tcrepobranch.RemoteUrl]` | Remote URL | 220 |
+| 4 | `[=tcrepobranch.RepoRoot]` | 仓库根 | 200 |
 
-「完整」那套里的 大小/修改日期/属性 用的是 TC 内置 `tc` 插件的字段，字段名是从 TC 自己的「选择插件字段」对话框里读出来的，实测在 TC 11.58 生效：
+**套 B「仓库信息(完整)」**（7 列 = full 视图三列 + 上面四列）
 
-- `[=tc.size]` → `20,511` / `<DIR>`
-- `[=tc.writedate]` → `2026/06/12 21:53`
-- `[=tc.attributestr]` → `-a--` / `--h-`
+| 顺序 | 字段 | 列标题 | 宽度 |
+|---|---|---|---|
+| 1 | `[=tc.size]` | 大小 | 80 |
+| 2 | `[=tc.writedate]` | 修改日期 | 80 |
+| 3 | `[=tc.attributestr]` | 属性 | 60 |
+| 4 | `[=tcrepobranch.Branch]` | 分支 | 90 |
+| 5 | `[=tcrepobranch.RepoType]` | 类型 | 60 |
+| 6 | `[=tcrepobranch.RemoteUrl]` | Remote URL | 220 |
+| 7 | `[=tcrepobranch.RepoRoot]` | 仓库根 | 200 |
+
+> `tc.*` 是本插件之外 TC 自带的内容插件 `tc`，不用安装。上面三个 `tc` 字段名是在 TC 11.58 的 `Choose plugin property` 对话框里读到的，并已实测出值：`tc.size` → `20,511` / `<DIR>`，`tc.writedate` → `2026/06/12 21:53`，`tc.attributestr` → `-a--` / `--h-`。
+> 注意 `tc.attributes` 是数字掩码，想看 `-a--` 这种字符串必须用 `attributestr`。
+
+### 这些值写在 ini 的哪里（想核对/备份时用）
+
+同一套列的四个键在 `wincmd.ini` 的 `[CustomFields]` 段，编号 N 从 1 起：
+
+```
+Titles    = 套A名|套B名
+HeadersN  = 列标题，用字面 \n 分隔
+ContentsN = [=插件.字段]，用字面 \n 分隔，顺序与 HeadersN 一一对应
+WidthsN   = 比 ContentsN 多前两个数（名称、扩展名两个固定列），负数 = 右对齐
+OptionsN  = -1|1      （第一位：对齐方式 -1 = 默认；第二位：1 = 显示水平滚动条）
+```
 
 `tc` 插件完整字段名（同一对话框读到的，可用于自己拼列）：
 `fullname` `name` `ext` `dosname` `comment` `path` `size` `creationdate` `creationtime`
@@ -81,16 +117,11 @@ powershell -ExecutionPolicy Bypass -File .\install-columns.ps1
 `versionstring` `versionnr` `file type` `random number` `path length`
 `case sensitive name` `case sensitive in folder` `ZoneId` `HostUrl` `ReferrerUrl`
 
-（注意 `attributes` 是数字位掩码，想在列里看 `-a--` 这种字符串要用 `attributestr`。）
+### 关于 `install-columns.ps1`
 
-- 写之前自动备份 `wincmd.ini.bak-yyyyMMdd-HHmmss`；写完回读校验，不一致自动回滚。
-- 保留 ini 原编码（UTF-16LE / UTF-8 / 系统 ANSI 自动识别）。
-- 幂等：重复运行只更新同名集合，不会堆重复列。
-- **必须先退出 TC**（TC 退出时会整体重写 ini，会把改动覆盖掉），脚本检测到 TC 在跑会直接拒绝。
-- `-Only 简版` / `-Only 完整` 只写一套；`-DryRun` 只看会写什么；`-Restore` 从最近备份还原。
-- 你原有的列集合不会被改动，脚本只追加/更新自己那几套。
+仓库里那个脚本会**直接改写 `wincmd.ini`** 来批量建列（带备份、回读校验、退出 TC 才写）。它能用，但是侵入式做法：绕过 TC 自己的写入逻辑，TC 版本升级换了格式就得跟着改，出错时你得从备份回滚。
 
-想手工加列：面板上右键列头 → 配置自定义列 → 新建 → 添加列 → 内容插件字段里选 `TCRepoBranch` → `Branch`。
+**现在不推荐使用**，以上手工步骤 + 参数表才是主路径。脚本保留在仓库里仅供参考。
 
 ## 依赖
 
