@@ -7,14 +7,20 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist'
+$version = '1.0.0'
 
 $targets = @(
     @{ Dir = 'build32'; Arch = 'Win32'; Suffix = '.wdx';   SubDir = 'Release' },
     @{ Dir = 'build64'; Arch = 'x64';   Suffix = '.wdx64'; SubDir = 'Release' }
 )
 
-if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
-New-Item -ItemType Directory -Path $dist | Out-Null
+if (-not (Test-Path -LiteralPath $dist)) { New-Item -ItemType Directory -Path $dist | Out-Null }
+# clear per-file: the folder itself (or a just-delivered zip) may still be held open
+Get-ChildItem -LiteralPath $dist -File -Force -ErrorAction SilentlyContinue |
+    ForEach-Object {
+        try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop }
+        catch { Write-Warning "skip locked file: $($_.Name)" }
+    }
 
 foreach ($t in $targets) {
     $buildDir = Join-Path $root $t.Dir
@@ -38,8 +44,9 @@ if (Test-Path -LiteralPath $probe) { Copy-Item -LiteralPath $probe -Destination 
 Copy-Item -LiteralPath (Join-Path $root 'pluginst.inf') -Destination $dist
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination $dist
 
-$zip = Join-Path $root 'dist\TCRepoBranch.zip'
-Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip -Force
+$zip = Join-Path $dist "TCRepoBranch-v$version.zip"
+$payload = Get-ChildItem -LiteralPath $dist -File | Where-Object { $_.Extension -ne '.zip' }
+Compress-Archive -Path ($payload | ForEach-Object { $_.FullName }) -DestinationPath $zip -Force
 
 Write-Host ''
 Write-Host "done:"

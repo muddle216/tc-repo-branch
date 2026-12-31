@@ -30,6 +30,9 @@ Total Commander 内容插件（WDX）：在文件列表里加自定义列，显�
 
 ## 安装
 
+### 方式 0：下载 Release 里的 zip
+在 [Releases](https://github.com/muddle216/tc-repo-branch/releases) 下载 `TCRepoBranch-v*.zip`，用 TC 打开它双击安装即可（内含 32/64 位 DLL 与 `pluginst.inf`）。自己从源码编译见下文“编译”。
+
 ### 方式 A：TC 内置安装器（推荐）
 1. 用 TC 打开 `dist\TCRepoBranch.zip`，双击 → 按提示安装（前提：配置 → 选项 → 打包程序里勾选“将压缩包当作目录处理”）。
 2. 配置 → 选项 → 插件 → 内容插件，确认列表里出现 `TCRepoBranch`。
@@ -82,3 +85,7 @@ dist\wdxprobe.exe dist\TCRepoBranch.wdx64 D:\some\svn\wc\trunk D:\some\git\repo
 - 非标准 SVN 布局不做猜测，`Branch` 会退化为相对仓库根的路径。
 - 受 SVN 工作副本格式限制，`Branch` 反映的是**工作副本当前 URL**，执行 `svn switch` 后需刷新（F2）才更新。
 - 网络路径、压缩包内部、FTP 等虚拟文件系统里没有 `.svn` / `.git`，结果为空。
+
+## License
+
+[MIT](LICENSE) © 2027 muddle216

@@ -1,0 +1,22 @@
+# Keep line endings stable across machines for a Windows C++ / Win32 project.
+# .rc and .def are consumed by the MSVC resource compiler and linker.
+* text=auto
+
+*.cpp  text eol=crlf
+*.h    text eol=crlf
+*.rc   text eol=crlf
+*.def  text eol=crlf
+*.ps1  text eol=crlf
+*.inf  text eol=crlf
+*.md   text eol=lf
+*.txt  text eol=lf
+.gitattributes text eol=lf
+.gitignore     text eol=lf
+
+# build artifacts that may appear next to sources must never be "normalized"
+*.wdx   binary
+*.wdx64 binary
+*.zip   binary
+*.lib   binary
+*.exp   binary
+*.pdb   binary
