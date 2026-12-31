@@ -1,0 +1,7 @@
+LIBRARY TCRepoBranch
+EXPORTS
+    ContentGetSupportedField
+    ContentGetValue
+    ContentGetValueW
+    ContentSetDefaultParams
+    ContentPluginUnloading

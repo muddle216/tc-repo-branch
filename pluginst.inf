@@ -1,0 +1,5 @@
+[plugininstall]
+description=TCRepoBranch - show SVN/Git branch in Total Commander columns
+type=wdx
+file=TCRepoBranch.wdx
+defaultdir=TCRepoBranch

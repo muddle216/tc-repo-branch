@@ -1,0 +1,22 @@
+# build outputs
+build32/
+build64/
+
+# packaged releases
+dist/
+*.zip
+
+# MSVC / CMake user state
+.vs/
+*.user
+*.suo
+CMakeSettings.json
+CMakeUserPresets.json
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+
+# temp verification workspaces
+_verify/
