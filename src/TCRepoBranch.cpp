@@ -46,8 +46,10 @@ const ULONGLONG kSvnTimeoutMs    = 4000;    // hard cap for one svn.exe run
 const ULONGLONG kRetryEmptyMs    = 300000;  // retry roots/dirs that yielded nothing
 const ULONGLONG kBusyTimeoutMs   = 60000;   // an abandoned "busy" marker expires
 const ULONGLONG kWaitForOtherMs  = 8000;    // background callers wait for in-flight work
-const size_t    kMaxDirs         = 20000;
-const size_t    kMaxRoots        = 512;
+const size_t    kSoftDirs        = 4000;    // start sweeping idle directories above this
+const size_t    kHardDirs        = 20000;   // absolute cap, then hard reset
+const ULONGLONG kDirIdleMs       = 1800000; // 30 min untouched -> swept away
+const size_t    kMaxRoots        = 4096;
 const wchar_t*  kPlaceholder     = L"...";
 
 // ------------------------------------------------------------------
@@ -596,51 +598,27 @@ void SvnInfo(const std::wstring& repoRoot, std::wstring& branch, std::wstring& r
 }
 
 // ------------------------------------------------------------------
-// repository detection
-// ------------------------------------------------------------------
-
-struct Repo {
-    int kind;               // 0 none, 1 svn, 2 git
-    std::wstring root;
-    Repo() : kind(0) {}
-};
-
-bool DetectRepo(const std::wstring& startDir, Repo& repo)
-{
-    std::wstring cur = StripTrailingSep(startDir);
-    for (;;) {
-        if (IsDirPath(Join(cur, L".svn"))) {
-            repo.kind = 1;
-            repo.root = cur;
-            return true;
-        }
-        std::wstring headPath;
-        if (GitHeadPath(cur, headPath)) {
-            repo.kind = 2;
-            repo.root = cur;
-            return true;
-        }
-        std::wstring up = ParentDir(cur);
-        if (up.empty() || up == cur) break;
-        cur = up;
-    }
-    return false;
-}
-
-// ------------------------------------------------------------------
-// two-level cache
-//   g_dirs : directory                      -> repository root (cheap to build)
-//   g_roots: repository root                -> branch / url (one svn run)
+// cache storage (in-process only, dies with the TC process)
+//
+//   Dirs()    : directory (normalized, lowercase) -> DirMark { kind, rootId }
+//   RootIds() : repository root (lowercase)      -> slot id
+//   Slots()   : slot id                          -> root / branch / remoteUrl
+//
+// A directory only probes its *own* level for .svn / .git and otherwise
+// inherits its parent's mark, so resolving a cold tree costs at most two
+// syscalls per directory instead of one full walk to the drive root each
+// time. DirMark stores an id, not a path copy, which keeps the map small.
 // ------------------------------------------------------------------
 
 struct DirMark {
-    int kind;
-    std::wstring root;      // original case, empty when kind == 0
-    ULONGLONG stamp;
-    DirMark() : kind(0), stamp(0) {}
+    int kind;           // 0 none, 1 svn, 2 git
+    unsigned rootId;    // index into Slots(), meaningful only when kind != 0
+    ULONGLONG stamp;    // when it was computed (drives negative caching)
+    ULONGLONG used;     // last hit (drives the idle sweep)
+    DirMark() : kind(0), rootId(0), stamp(0), used(0) {}
 };
 
-struct RootEntry {
+struct RootEntry {      // value handed to the field layer
     int kind;
     std::wstring root;
     std::wstring branch;
@@ -648,6 +626,18 @@ struct RootEntry {
     bool busy;
     ULONGLONG stamp;
     RootEntry() : kind(0), busy(false), stamp(0) {}
+};
+
+struct RootSlot {
+    int kind;
+    std::wstring root;
+    std::wstring branch;
+    std::wstring remoteUrl;
+    bool busy;
+    bool valid;         // a compute has finished for this root
+    ULONGLONG stamp;
+    ULONGLONG used;
+    RootSlot() : kind(0), busy(false), valid(false), stamp(0), used(0) {}
 };
 
 std::mutex& Mu()
@@ -668,9 +658,15 @@ std::unordered_map<std::wstring, DirMark>& Dirs()
     return d;
 }
 
-std::unordered_map<std::wstring, RootEntry>& Roots()
+std::vector<RootSlot>& Slots()
 {
-    static std::unordered_map<std::wstring, RootEntry> r;
+    static std::vector<RootSlot> s;
+    return s;
+}
+
+std::unordered_map<std::wstring, unsigned>& RootIds()
+{
+    static std::unordered_map<std::wstring, unsigned> r;
     return r;
 }
 
@@ -684,35 +680,143 @@ bool DeferFirstHit()
     return deferred;
 }
 
+// ---- helpers that must be called with Mu() held ---------------------
+
+void ResetCacheLocked()
+{
+    Dirs().clear();
+    RootIds().clear();
+    Slots().clear();
+}
+
+// get-or-create the slot holding branch/url for one repository root
+unsigned RootIdForLocked(const std::wstring& rootOrig, int kind)
+{
+    const std::wstring key = ToLower(rootOrig);
+    std::unordered_map<std::wstring, unsigned>::iterator it = RootIds().find(key);
+    if (it != RootIds().end()) return it->second;
+
+    // dir marks hold ids, so shrinking the slot table means dropping both
+    if (Slots().size() >= kMaxRoots) ResetCacheLocked();
+
+    RootSlot s;
+    s.kind = kind;
+    s.root = rootOrig;
+    Slots().push_back(s);
+    const unsigned id = (unsigned)(Slots().size() - 1);
+    RootIds()[key] = id;
+    return id;
+}
+
+bool DirMarkUsable(const DirMark& m, ULONGLONG now)
+{
+    // negative marks expire, so a folder that later becomes a working copy is noticed
+    return m.kind != 0 || (now - m.stamp) <= kRetryEmptyMs;
+}
+
+// Hit accounting for the trace file: proves "one probe per directory".
+struct Stats {
+    ULONGLONG dirHit, dirMiss, ownProbe, rootCompute, sweepRun;
+    Stats() : dirHit(0), dirMiss(0), ownProbe(0), rootCompute(0), sweepRun(0) {}
+};
+
+Stats& St()
+{
+    static Stats s;
+    return s;
+}
+
+// drop idle directory entries once the map grows past kSoftDirs
+void SweepDirsLocked(ULONGLONG now)
+{
+    if (Dirs().size() < kSoftDirs) return;
+    static ULONGLONG lastSweep = 0;
+    if (now - lastSweep < 5000) return;      // at most once per 5 s
+    lastSweep = now;
+
+    std::unordered_map<std::wstring, DirMark>& d = Dirs();
+    for (std::unordered_map<std::wstring, DirMark>::iterator it = d.begin(); it != d.end(); ) {
+        const DirMark& m = it->second;
+        const bool stale = (m.kind == 0) ? (now - m.stamp > kRetryEmptyMs)
+                                         : (now - m.used  > kDirIdleMs);
+        if (stale) it = d.erase(it);
+        else ++it;
+    }
+    ++St().sweepRun;      // one sweep happened (counter = number of sweeps)
+    if (d.size() >= kHardDirs) ResetCacheLocked();
+}
+
+// ---- directory -> repository ----------------------------------------
+
 // Resolve (and cache) which repository a directory belongs to.
 bool GetDirMark(const std::wstring& dir, DirMark& out)
 {
-    const std::wstring key = ToLower(dir);
-    {
+    std::wstring orig = StripTrailingSep(dir);
+    if (orig.empty()) return false;
+    const std::wstring key = ToLower(orig);
+    const ULONGLONG now = GetTickCount64();
+
+    {   // hot path: one hash lookup, no syscalls
         std::lock_guard<std::mutex> lk(Mu());
-        std::unordered_map<std::wstring, DirMark>& m = Dirs();
-        std::unordered_map<std::wstring, DirMark>::iterator it = m.find(key);
-        if (it != m.end()) {
-            // negative marks expire so a directory that becomes a working copy is noticed
-            if (it->second.kind != 0 || (GetTickCount64() - it->second.stamp) <= kRetryEmptyMs) {
-                out = it->second;
-                return true;
-            }
+        std::unordered_map<std::wstring, DirMark>::iterator it = Dirs().find(key);
+        if (it != Dirs().end() && DirMarkUsable(it->second, now)) {
+            // touch `used` rarely: writing on every hit turns the hit path into a
+            // contended write and makes 8 threads slower than one
+            if (now - it->second.used > 60000) it->second.used = now;
+            ++St().dirHit;
+            out = it->second;
+            return true;
         }
+        ++St().dirMiss;
     }
 
-    Repo repo;
-    DetectRepo(dir, repo);
+    // walk up only until the nearest *cached* ancestor; remember the chain
+    std::vector<std::wstring> keys;
+    std::vector<std::wstring> origs;
+    DirMark base;
+    bool haveBase = false;
+    std::wstring ck = key, co = orig;
+    for (;;) {
+        keys.push_back(ck);
+        origs.push_back(co);
+        const std::wstring pk = ParentDir(ck);
+        if (pk.empty() || pk == ck) break;          // reached the drive/UNC root
+        {
+            std::lock_guard<std::mutex> lk(Mu());
+            std::unordered_map<std::wstring, DirMark>::iterator it = Dirs().find(pk);
+            if (it != Dirs().end() && DirMarkUsable(it->second, now)) {
+                it->second.used = now;
+                base = it->second;
+                haveBase = true;
+                break;
+            }
+        }
+        ck = pk;
+        co = ParentDir(co);
+    }
 
-    DirMark mark;
-    mark.kind = repo.kind;
-    mark.root = repo.root;
-    mark.stamp = GetTickCount64();
+    // fill the chain from the top down: each level only probes itself
+    DirMark mark = base;
+    if (!haveBase) { mark.kind = 0; mark.rootId = 0; }
+    for (size_t i = keys.size(); i-- > 0; ) {
+        const std::wstring& o = origs[i];
+        int kind = 0;
+        std::wstring head;
+        if (IsDirPath(Join(o, L".svn"))) kind = 1;
+        else if (PathExists(Join(o, L".git")) && GitHeadPath(o, head)) kind = 2;
 
-    std::lock_guard<std::mutex> lk(Mu());
-    std::unordered_map<std::wstring, DirMark>& m = Dirs();
-    if (m.size() >= kMaxDirs) m.clear();
-    m[key] = mark;
+        std::lock_guard<std::mutex> lk(Mu());
+        if (kind != 0) {
+            mark.kind = kind;
+            mark.rootId = RootIdForLocked(o, kind);
+        }
+        mark.stamp = now;
+        mark.used = now;
+        ++St().ownProbe;
+        SweepDirsLocked(now);
+        Dirs()[keys[i]] = mark;
+    }
+
     out = mark;
     return true;
 }
@@ -736,79 +840,70 @@ void ComputeRoot(const std::wstring& root, int kind, RootEntry& out)
 // answer with a placeholder because another thread is already working on it.
 bool GetRootEntry(const DirMark& mark, int flags, RootEntry& out)
 {
-    const std::wstring key = ToLower(mark.root);
+    if (mark.kind == 0) return false;
+    const unsigned id = mark.rootId;
+    const int kind = mark.kind;
 
     std::unique_lock<std::mutex> lk(Mu());
-    std::unordered_map<std::wstring, RootEntry>& m = Roots();
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        std::unordered_map<std::wstring, RootEntry>::iterator it = m.find(key);
+        if (id >= Slots().size()) return false;
 
-        if (it == m.end()) {
-            // First request for this working copy.
-            if ((flags & CONTENT_DELAYIFSLOW) && DeferFirstHit()) {
-                RootEntry busy;
-                busy.kind = mark.kind;
-                busy.root = mark.root;
-                busy.busy = true;
-                busy.stamp = GetTickCount64();
-                if (m.size() >= kMaxRoots) m.clear();
-                m[key] = busy;
-                lk.unlock();
-                return false;       // placeholder now, real value on the next call
-            }
-            RootEntry busy;
-            busy.kind = mark.kind;
-            busy.root = mark.root;
-            busy.busy = true;
-            busy.stamp = GetTickCount64();
-            if (m.size() >= kMaxRoots) m.clear();
-            m[key] = busy;
-            lk.unlock();
-
-            RootEntry computed;
-            ComputeRoot(mark.root, mark.kind, computed);
-
-            {
-                std::lock_guard<std::mutex> g(Mu());
-                Roots()[key] = computed;
-            }
-            Cv().notify_all();
-            out = computed;
-            return true;
-        }
-
-        RootEntry& s = it->second;
-        if (s.busy) {
-            const bool stale = (GetTickCount64() - s.stamp) > kBusyTimeoutMs;
-            if (!stale) {
-                if (flags & CONTENT_DELAYIFSLOW) return false;   // do not queue up
-                // A background call: wait for the owner instead of duplicating the work.
-                Cv().wait_for(lk, std::chrono::milliseconds(kWaitForOtherMs));
-                if (attempt < 2) continue;
-                return false;
-            }
-            s.busy = false;
-        }
+        // Copy the slot: Slots() may reallocate while the lock is released below.
+        RootSlot s = Slots()[id];
+        const ULONGLONG now = GetTickCount64();
 
         const bool empty = s.branch.empty() && s.remoteUrl.empty();
-        if (!empty || (GetTickCount64() - s.stamp) <= kRetryEmptyMs) {
-            out = s;
+        if (s.valid && (!empty || (now - s.stamp) <= kRetryEmptyMs)) {
+            Slots()[id].used = now;
+            out.kind = s.kind;
+            out.root = s.root;
+            out.branch = s.branch;
+            out.remoteUrl = s.remoteUrl;
+            out.stamp = s.stamp;
             return true;
         }
 
-        s.busy = true;
-        s.stamp = GetTickCount64();
+        if (s.busy && (now - s.stamp) <= kBusyTimeoutMs) {
+            if (flags & CONTENT_DELAYIFSLOW) return false;    // do not queue up
+            // A background call: wait for the owner instead of duplicating the work.
+            Cv().wait_for(lk, std::chrono::milliseconds(kWaitForOtherMs));
+            if (attempt < 2) continue;
+            return false;
+        }
+
+        if ((flags & CONTENT_DELAYIFSLOW) && DeferFirstHit()) {
+            Slots()[id].busy = true;
+            Slots()[id].stamp = now;
+            return false;       // placeholder now, real value on the next call
+        }
+
+        Slots()[id].busy = true;
+        Slots()[id].stamp = now;
+        const std::wstring root = s.root;
+        ++St().rootCompute;
         lk.unlock();
 
         RootEntry computed;
-        ComputeRoot(mark.root, mark.kind, computed);
-        {
-            std::lock_guard<std::mutex> g(Mu());
-            Roots()[key] = computed;
-        }
+        ComputeRoot(root, kind, computed);
+
+        lk.lock();
+        RootSlot& w = Slots()[id];
+        w.kind = kind;
+        w.root = computed.root.empty() ? root : computed.root;
+        w.branch = computed.branch;
+        w.remoteUrl = computed.remoteUrl;
+        w.busy = false;
+        w.valid = true;
+        w.stamp = GetTickCount64();
+        w.used = w.stamp;
+        out.kind = w.kind;
+        out.root = w.root;
+        out.branch = w.branch;
+        out.remoteUrl = w.remoteUrl;
+        out.stamp = w.stamp;
+        lk.unlock();
         Cv().notify_all();
-        out = computed;
         return true;
     }
     return false;
@@ -935,8 +1030,14 @@ void __stdcall ContentSetDefaultParams(ContentDefaultParamStruct* dps)
 void __stdcall ContentPluginUnloading(void)
 {
     std::lock_guard<std::mutex> lk(Mu());
-    Dirs().clear();
-    Roots().clear();
+    Trace(L"stats dirHit=" + std::to_wstring(St().dirHit) +
+          L" dirMiss=" + std::to_wstring(St().dirMiss) +
+          L" ownProbe=" + std::to_wstring(St().ownProbe) +
+          L" rootCompute=" + std::to_wstring(St().rootCompute) +
+          L" sweeps=" + std::to_wstring(St().sweepRun) +
+          L" dirsCached=" + std::to_wstring(Dirs().size()) +
+          L" slots=" + std::to_wstring(Slots().size()));
+    ResetCacheLocked();
 }
 
 } // extern "C"

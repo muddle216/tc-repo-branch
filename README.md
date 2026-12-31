@@ -132,96 +132,97 @@ OptionsN  = -1|1      （第一位：对齐方式 -1 = 默认；第二位：1 = 
 
 ## 性能设计（为什么进一个大目录不会一行一行卡）
 
-两级缓存，把“每个文件各算一遍”压成“每个仓库根算一次”：
+**v1.2.0 起是“逐级继承 + 两级表”，不再逐文件、也不再每次向上走到盘根**：
 
-1. **目录 → 仓库根**（`g_dirs`）：一次 `GetFileAttributesW` 跳跃逐级向上，命中缓存后是纯内存哈希查找。
-2. **仓库根 → 分支/类型/RemoteUrl**（`g_roots`）：一次 `svn info`（Git 则读文件），结果被同一仓库根下所有文件共享。
+1. **目录 → 仓库（继承式）**：新目录只探测**自己这一层**有没有 `.svn` / `.git`（≤2 次 `GetFileAttributesW`）；没有就**继承父目录的结论**。所以一棵冷树是「每目录问一次」，不是「每目录走一遍深度」。
+2. **仓库 → 分支/类型/RemoteUrl**：每个仓库根只算一次（SVN 一次 `svn info`，Git 直接读 `.git`），结果被该根下所有文件共享。
+3. **首次命中同步计算**：第一个请求直接把值算好，整表一次填满，不会逐行闪 `...`。想要旧行为设 `TCREPOBRANCH_DELAY=1`。
+4. **并发去重**：同一个仓库根被多个线程同时请求时，只有一个线程真跑 `svn.exe`，其余拿占位或等待（`busy` 标记 + 条件变量），等待上限 8 s、重试 3 次。
+5. 单次 `svn.exe` 硬超时 4 s；空结果 300 s 后允许重试。
 
-- **首次命中同步计算**：第一个进来的请求直接把结果算好并缓存，整表一次填满，不会让每一行先闪 `...` 再逐个变值。
-  想要旧的“先返回 `...`、后台再算”的行为，设 `TCREPOBRANCH_DELAY=1`。
-- **并发去重**：同一个仓库根同时被多个 TC 线程请求时，只有一个线程真正跑 `svn.exe`，其余等待或拿占位值（`g_roots` 内 `busy` 标记 + 条件变量）。
-- 单次 `svn.exe` 硬超时 4 秒，超时即终止子进程，避免拖死列表。
-- 空结果（非仓库 / svn 失败）5 分钟后允许重试，不会把一次临时故障永久固化。
-- 缓存上限 20000 个目录（`kMaxDirs`），超过则整体清空重建。
+实测（4285 个文件的一个 SVN 目录，4 字段 × 4 线程，`TCREPOBRANCH_TRACE` 计数）：
 
-> 缓存的存储位置、键的规范化、锁的种类、失效规则见下文「缓存存储设计」。
+```
+svn.exe start root=D:\wamp\www\furry_res          ← 全程只启动 1 次
+stats dirHit=85699 dirMiss=1 ownProbe=5 rootCompute=1 dirsCached=5 slots=1
+```
 
-实测（本机，`_perf\wc` 一个 SVN 工作副本目录）：
+- `dirMiss=1` + `ownProbe=5`：只有第一次进来时探了 5 层目录（`icon→res→furry_res→www→wamp`），之后 85699 次取值全部是内存命中，**零系统调用**。
+- `rootCompute=1`：整个仓库根只算了一次。
 
-| 场景 | 结果 |
-|---|---|
-| 单目录 1 个文件 × 4 字段 | 约 90 ms（含一次 `svn info`） |
-| 单目录 50 个文件 × 4 字段 | 约 112 ms（`svn info` 只跑 1 次） |
-| 50 个文件 × 4 字段 × 8 线程并发 | `svn.exe` 启动 **1** 次（用 `TCREPOBRANCH_TRACE` 计数核实） |
+> 存储位置、锁、键规范化、失效与回收见下一节。
 
 ## 缓存存储设计
 
-### 现状（代码实际做法）
+### 现在的实现（v1.2.0）
 
-**存在哪：** 进程内堆内存，插件 DLL 里的函数内 `static` 变量——
+**存储位置：** 只存在**内存**——插件 DLL 里的函数内 `static`，属于 TC 进程的堆；不落盘、不跨进程、不跨 32/64 位，TC 退出即丢。
 
-- `Dirs()`：`static std::unordered_map<std::wstring, DirMark>`，key = `ToLower(目录全路径)`，value = `{kind, root, stamp}`（`root` 是宽字符串副本）。
-- `Roots()`：`static std::unordered_map<std::wstring, RootEntry>`，key = `ToLower(仓库根)`，value = `{kind, root, branch, remoteUrl, busy, stamp}`。
+| 容器 | 类型 | 键 → 值 | 说明 |
+|---|---|---|---|
+| `Dirs()` | `std::unordered_map<std::wstring, DirMark>` | 目录（小写） → `{kind, rootId, stamp, used}` | 24 字节定长，**不存路径副本**，只存 slot 号 |
+| `RootIds()` | `std::unordered_map<std::wstring, unsigned>` | 仓库根（小写） → slot id | 仓库根数量极少 |
+| `Slots()` | `std::vector<RootSlot>` | id → `{kind, root, branch, remoteUrl, busy, valid, stamp, used}` | 每根一条 |
 
-不落盘、不跨进程、不跨 32/64 位；TC 进程退出即丢，下次开 TC 全部重算。
+**锁：** 一把全局 `std::mutex`（`Mu()`，非递归、独占），加锁位置只有三处：
 
-**锁：** 一把全局**非递归独占互斥锁**（`static std::mutex`，`Mu()`），所有线程在“查表/写表”上串行；临界区只覆盖哈希查找与插入，`svn`/读文件的系统调用都在锁外。等别人算完用 `static std::condition_variable`（`Cv()`）+ `std::unique_lock`，`wait_for` 最多 8 s、重试 3 次。没有读写锁、没有分片。
+- `GetDirMark` 的哈希查找与写回（`std::lock_guard`）；
+- `GetRootEntry` 的整段状态机（`std::unique_lock`，因为它要 `wait_for` 条件变量 `Cv()`）；
+- `ContentPluginUnloading` 的清空。
 
-**失效：** `stamp` = `GetTickCount64()`；空结果 300 s 后可重算；`busy` 超 60 s 视为遗弃；`kMaxDirs` = 20000 超限整体清空。
+**锁外**才跑 `svn.exe`、读 `.git`、做 `GetFileAttributesW`，所以慢操作不占锁。
 
-### 已知的缺口（都能改进）
+**内存压力（估算，按 MSVC x64 结构推算，未做运行时实测）：**
 
-1. **逐级向上是每次冷路径都重走**：`DetectRepo()` 从当前目录一层层 `GetFileAttributesW` 到根。缓存只省了“问过的目录”，没省“新目录要走完深度”。
-2. **没有逐级继承**：子目录若自己没有 `.svn`/`.git`，结果必然等于父目录，本可直接继承父的缓存。
-3. **没有持久化**：每次开 TC 每个仓库根都要重跑一次 `svn info`。
-4. **没有读写锁/分片**：8 线程时所有查表串行。
-5. `DirMark` 存了 `root` 字符串副本，目录多时内存翻倍（可只存 rootId）。
+| 项目 | 每条 | 软上限 4000 条 | 硬上限 20000 条 |
+|---|---|---|---|
+| 目录表（含 key 字符串堆分配、哈希节点） | ≈ 200–230 B | ≈ 0.9 MB | ≈ 4.4 MB |
+| 仓库槽（每根三条路径串） | ≈ 300–400 B | 实际几十条 ≈ 10–20 KB | 上限 4096 条 ≈ 1.5 MB |
 
-### 建议的目标结构
+对比 v1.1.0：那时 `DirMark` 里还存了一份仓库根路径副本，每条多 100 B 左右，20000 条时约 6.8 MB。现在省掉了那份副本。
 
-```
-L0  dir  -> { rootId | NONE, stamp }          // 继承式，只存 id 不存串
-L1  root -> { kind, branch, remoteUrl, stamp } // 每个仓库根一份
-L2  (可选) 磁盘快照：%LOCALAPPDATA%\TCRepoBranch\cache.bin
-```
+**回收机制（五道）：**
 
-**继承式解析**（替代逐级向上）：
+1. **负结果过期**：`kind == 0`（不是仓库）的条目 300 s 后失效，可被覆盖或清掉——所以“之后才 `svn checkout` 的目录”能自动被识别。
+2. **软上限 + 空闲清扫**：目录表涨过 **4000** 条后开始清扫（最多每 5 s 一次），删掉「负结果已过期」和「30 分钟没被用过」的正结果条目。
+3. **硬上限全清**：清扫后仍 ≥ **20000** 条 → 三张表整体重置（`ResetCacheLocked`）。
+4. **仓库槽上限**：`Slots()` 达 4096 → 同样整体重置（因为 `DirMark` 存的是 id，删单条会让引用悬空，所以只能整清）。
+5. **插件卸载/TC 退出**：`ContentPluginUnloading` 全清。
 
-```
-Mark(dir):
-    key = Normalize(dir)
-    命中 -> 返回
-    own = 只看自己这一层有没有 .svn / .git      // 最多 2 次 syscall
-    if own: mark = 自己
-    else:   mark = Mark(ParentDir(key))         // 父已缓存则 O(1)
-    写入 map[key] = mark
-```
+另外命中路径**不再每次写 `used`**，只有超过 60 s 才更新一次——避免把只读的命中变成写操作（写会让 8 个线程在同一条 cache line 上互相打）。
 
-冷启动 N 个目录、深度 d：成本 N×2 次 syscall（每目录问一次），而不是 N×d；热路径仍是 1 次哈希。**注意必须保留“先看自己这一层”**——Git 允许嵌套仓库/submodule，跳过自检会把子仓库错认成父仓库。
+**已知取舍：** 仓库槽没有独立的 LRU（受 id 引用限制），只能整表清；清扫是全表遍历（只在超软上限时发生，且有 5 s 节流）。
 
-**键规范化（容易漏的一环）**：`\\?\` 长路径前缀、UNC、8.3 短名、`subst` 盘符、junction/symlink、大小写、末尾分隔符、`C:` 与 `C:\` 都应收敛成同一个 key。
+**诊断：** 设 `TCREPOBRANCH_TRACE=<文件>`，插件卸载时会写一行 `stats dirHit=… dirMiss=… ownProbe=… rootCompute=… sweeps=… dirsCached=… slots=…`。
 
-**并发方案对比**
+### 与之相关的键规范化（尚未做）
+
+`\\?\` 长路径前缀、UNC 共享路径、8.3 短名、`subst` 盘符、junction/symlink、末尾分隔符都还没收敛成同一个 key。影响是：同一个目录若以不同写法出现，会各存一份（功能不受影响，只是多占几十字节）。
+
+### 评估过但当前没采纳的加固
+
+v1.2.0 采用的就是上文的“继承式 + 单锁 + 软/硬上限清扫”。下面这些是可选的进一步加强，各自写到落点为止，需要时再动：
+
+**并发**
 
 | 方案 | 适用 | 风险 | 门槛 |
 |---|---|---|---|
-| 单 mutex（现状） | 单线程 / 低并发 | 高并发下查表串行 | 无 |
+| 单 mutex（**当前实现**） | 桌面场景（TC 线程数有限） | 高并发查表串行 | 无 |
 | 分片 mutex（按 key 哈希 N 桶） | 中等并发 | 跨片一致性要自己保证 | 低 |
-| 读写锁（`shared_mutex` / SRWLOCK） | 读多写少（本场景典型） | 计算期间的写升级 | 低 |
+| 读写锁（`shared_mutex` / SRWLOCK，需 C++17 或 Windows 原生） | 读多写少 | 计算期间的写升级 | 低 |
 | 每个仓库根一把锁 | 极高并发 | 锁表管理、死锁 | 中 |
 
-**持久化方案对比**
+**持久化**（当前明确不做，TC 每次启动重算一次 `svn info`）
 
 | 方案 | 落点 | 失效依据 | 风险 |
 |---|---|---|---|
-| 不持久化（现状） | — | — | 每次开 TC 每根一次 `svn info` |
+| 不持久化（**当前实现**） | — | — | 每次开 TC 每根一次 `svn info` |
 | 单文件快照 | `%LOCALAPPDATA%\TCRepoBranch\cache.bin` | 文件头存 DLL 版本 + 每条存根上 `.svn`/`.git` 的 mtime + 全局 TTL | 写坏要靠临时文件 + 原子替换 |
 | 每根一文件 | 同上，按路径哈希命名 | 同上 | 小文件多 |
 | 写进 TC 的 ini | `wincmd.ini` | 同上 | 侵入 TC 配置，不建议 |
 
-**淘汰策略**：整体清空（现状，简单但会抖动）/ LRU / 后台按 TTL 清扫。
+**淘汰**：当前是「软上限清扫 + 硬上限全清」；若要更平滑可换 LRU（需侵入式链表）或后台 TTL 线程。
 
-**观测**：trace 里应分别计数 `own-probe`、`inherit-hit`、`root-compute`，才能证明“每目录只问一次、每根只算一次”。
 
 ## 诊断开关（环境变量）
 

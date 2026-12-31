@@ -28,6 +28,7 @@
 
 typedef int(__stdcall* PFN_GetSupportedField)(int FieldIndex, char* FieldName, char* Units, int maxlen);
 typedef int(__stdcall* PFN_GetValueW)(WCHAR* FileName, int FieldIndex, int UnitIndex, void* FieldValue, int maxlen, int flags);
+typedef void(__stdcall* PFN_Unloading)(void);
 
 static void PrintCode(int code)
 {
@@ -98,6 +99,7 @@ int wmain(int argc, wchar_t** argv)
         wprintf(L"missing ContentGetSupportedField / ContentGetValueW\n");
         return 1;
     }
+    PFN_Unloading unloading = (PFN_Unloading)GetProcAddress(mod, "ContentPluginUnloading");
     const std::vector<std::string> fields = DiscoverFields(getField);
 
     if (stress) {
@@ -139,6 +141,7 @@ int wmain(int argc, wchar_t** argv)
         const long long bg = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count();
         wprintf(L"foreground pass: %lld ms\n", fg);
         wprintf(L"background pass (%d threads): %lld ms\n", threads, bg);
+        if (unloading) unloading();   // lets the plugin dump its cache stats into the trace file
         FreeLibrary(mod);
         return 0;
     }
