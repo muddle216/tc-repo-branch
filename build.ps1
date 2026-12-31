@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist'
-$version = '1.0.0'
+$version = '1.1.0'
 
 $targets = @(
     @{ Dir = 'build32'; Arch = 'Win32'; Suffix = '.wdx';   SubDir = 'Release' },

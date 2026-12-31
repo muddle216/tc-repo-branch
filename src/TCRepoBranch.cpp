@@ -1,25 +1,24 @@
 // TCRepoBranch -- Total Commander content plugin (WDX).
 //
-// Purpose: add custom columns that show which SVN/Git branch a file or folder
-// belongs to, by walking up to the repository root and asking SVN / reading
-// Git's HEAD file.
-//
 // Fields:
-//   0 Branch    : "trunk" / branch name / relative SVN path if layout unknown
+//   0 Branch    : "trunk" / branch name / relative SVN path when the layout is unknown
 //   1 RepoType  : "SVN" or "Git"
-//   2 RepoRoot  : absolute path of the repository working copy root
+//   2 RepoRoot  : absolute path of the working copy root
+//   3 RemoteUrl : repository URL (SVN <url>, Git remote "origin" or first remote)
 //
-// Design notes:
-//   * No ContentGetDetectString is exported on purpose: the SDK's FORCE operand
-//     means "user picked Image/Multimedia", not "call for every file", and there
-//     is no directory test in a detect string. This plugin must answer for
-//     directories, so it is registered as always-called and stays cheap by
-//     caching per directory.
-//   * Git branch is read straight out of .git\HEAD (works for worktrees and
-//     submodules where .git is a file), so no git.exe is spawned.
-//   * SVN needs one `svn info --xml` call per distinct directory. The result is
-//     cached, and when Total Commander allows delayed extraction the slow path
-//     is deferred to its background thread so the file list never blocks.
+// Performance model (this is what keeps a 5000-file directory cheap):
+//   * a file list asks for every row and every column, so the only acceptable
+//     per-row cost is a hash lookup -- no syscall storms, no child processes;
+//   * results are therefore cached twice: directory -> repository root (a few
+//     GetFileAttributesW calls, once per directory), and repository root ->
+//     branch/url (one svn.exe run, once per working copy, not per directory);
+//   * concurrent requests for the same root are de-duplicated through a "busy"
+//     marker plus a condition variable, so N parallel column requests produce
+//     exactly one svn.exe, not N;
+//   * by default the first request for an unknown root is answered synchronously
+//     (one short stall) so the whole listing fills in one go instead of every
+//     row flashing "..." separately. Set TCREPOBRANCH_DELAY=1 to restore the
+//     ft_delayed behaviour where nothing ever blocks the UI;
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -33,6 +32,8 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <cstring>
 #include "contplug.h"
 
@@ -41,10 +42,13 @@ namespace {
 // ------------------------------------------------------------------
 // tunables
 // ------------------------------------------------------------------
-const ULONGLONG kSvnTimeoutMs      = 4000;    // hard cap for one svn.exe run
-const ULONGLONG kRetryAfterMs      = 300000;  // 5 min: retry entries with no result
-const size_t    kMaxCacheEntries   = 5000;
-const wchar_t*  kPlaceholder       = L"...";
+const ULONGLONG kSvnTimeoutMs    = 4000;    // hard cap for one svn.exe run
+const ULONGLONG kRetryEmptyMs    = 300000;  // retry roots/dirs that yielded nothing
+const ULONGLONG kBusyTimeoutMs   = 60000;   // an abandoned "busy" marker expires
+const ULONGLONG kWaitForOtherMs  = 8000;    // background callers wait for in-flight work
+const size_t    kMaxDirs         = 20000;
+const size_t    kMaxRoots        = 512;
+const wchar_t*  kPlaceholder     = L"...";
 
 // ------------------------------------------------------------------
 // string / path helpers
@@ -55,7 +59,6 @@ std::wstring Join(const std::wstring& dir, const wchar_t* name)
     std::wstring s = dir;
     while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
     if (s.empty()) return name;
-    // keep drive root form "C:\"
     if (s.size() == 2 && s[1] == L':') s += L'\\';
     else s += L'\\';
     s += name;
@@ -85,14 +88,12 @@ std::wstring StripTrailingSep(const std::wstring& in)
     for (;;) {
         if (s.size() <= 1) break;
         if (s.back() != L'\\' && s.back() != L'/') break;
-        if (s.size() == 3 && s[1] == L':') break;   // "C:\"
+        if (s.size() == 3 && s[1] == L':') break;
         s.pop_back();
     }
     return s;
 }
 
-// Length of the un-removable root part: 3 for "C:\", full "\\server\share"
-// prefix for UNC, 0 for relative paths.
 size_t RootLen(const std::wstring& s)
 {
     if (s.size() >= 2 && s[0] == L'\\' && s[1] == L'\\') {
@@ -109,13 +110,12 @@ size_t RootLen(const std::wstring& s)
     return 0;
 }
 
-// Parent of a directory; returns the same string when there is nowhere to go.
 std::wstring ParentDir(const std::wstring& in)
 {
     std::wstring s = StripTrailingSep(in);
     if (s.empty()) return s;
-    size_t root = RootLen(s);
-    size_t pos = s.find_last_of(L"\\/");
+    const size_t root = RootLen(s);
+    const size_t pos = s.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return s;
     if (pos < root) return s.substr(0, root);
     return s.substr(0, pos);
@@ -132,7 +132,6 @@ bool PathExists(const std::wstring& p)
     return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Directory that a panel entry lives in: itself for folders, parent for files.
 std::wstring ContainerDir(const std::wstring& fileName)
 {
     std::wstring p = StripTrailingSep(fileName);
@@ -178,7 +177,7 @@ bool ReadFileBytes(const std::wstring& path, std::string& out)
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size;
-    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= (LONGLONG)(1 << 20)) {
+    if (GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart <= (LONGLONG)(4 << 20)) {
         out.resize((size_t)size.QuadPart);
         DWORD read = 0;
         if (!ReadFile(h, &out[0], (DWORD)out.size(), &read, NULL)) out.clear();
@@ -186,6 +185,31 @@ bool ReadFileBytes(const std::wstring& path, std::string& out)
     }
     CloseHandle(h);
     return !out.empty();
+}
+
+// ------------------------------------------------------------------
+// optional diagnostics: TCREPOBRANCH_TRACE=<file> logs every svn.exe run
+// ------------------------------------------------------------------
+
+void Trace(const std::wstring& line)
+{
+    wchar_t path[MAX_PATH * 2];
+    DWORD n = GetEnvironmentVariableW(L"TCREPOBRANCH_TRACE", path, (DWORD)(sizeof(path) / sizeof(path[0])));
+    if (n == 0 || n >= sizeof(path) / sizeof(path[0])) return;
+
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::wstring text = line + L"\r\n";
+    std::string utf8;
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), NULL, 0, NULL, NULL);
+    if (len > 0) {
+        utf8.resize((size_t)len);
+        WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), &utf8[0], len, NULL, NULL);
+        DWORD written = 0;
+        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &written, NULL);
+    }
+    CloseHandle(h);
 }
 
 // ------------------------------------------------------------------
@@ -273,26 +297,23 @@ bool RunCapture(const std::wstring& cmdLine, const std::wstring& cwd,
 }
 
 // ------------------------------------------------------------------
-// svn.exe / git.exe discovery
+// svn.exe discovery
 // ------------------------------------------------------------------
 
 std::wstring FindSvnExe()
 {
-    // 1. explicit override
     wchar_t overridePath[MAX_PATH * 2];
     DWORD n = GetEnvironmentVariableW(L"TCREPOBRANCH_SVN", overridePath,
                                       (DWORD)(sizeof(overridePath) / sizeof(overridePath[0])));
     if (n > 0 && n < sizeof(overridePath) / sizeof(overridePath[0]) && PathExists(overridePath))
         return overridePath;
 
-    // 2. PATH
     wchar_t found[MAX_PATH * 2];
     wchar_t* filePart = NULL;
     DWORD r = SearchPathW(NULL, L"svn.exe", NULL,
                           (DWORD)(sizeof(found) / sizeof(found[0])), found, &filePart);
     if (r > 0 && r < sizeof(found) / sizeof(found[0])) return found;
 
-    // 3. common install locations
     const wchar_t* candidates[] = {
         L"C:\\Program Files\\TortoiseSVN\\bin\\svn.exe",
         L"C:\\Program Files (x86)\\TortoiseSVN\\bin\\svn.exe",
@@ -385,26 +406,24 @@ std::vector<std::wstring> SplitPath(const std::wstring& s)
     return parts;
 }
 
-// rel: "^/" for repo root, "^/trunk", "^/branches/1.2/x", "^/tags/v1", ...
 std::wstring BranchFromRelative(const std::wstring& relIn)
 {
     std::wstring rel = relIn;
     if (!rel.empty() && rel[0] == L'^') rel = rel.substr(1);
     std::vector<std::wstring> seg = SplitPath(rel);
-    if (seg.empty()) return std::wstring();                 // at repo root: no branch
+    if (seg.empty()) return std::wstring();
 
     if (seg[0] == L"trunk") return L"trunk";
     if ((seg[0] == L"branches" || seg[0] == L"tags") && seg.size() >= 2) return seg[1];
 
-    // non-standard layout: look for the conventional segments anywhere
     for (size_t i = 0; i < seg.size(); ++i) {
         if (seg[i] == L"trunk") return L"trunk";
         if ((seg[i] == L"branches" || seg[i] == L"tags") && i + 1 < seg.size()) return seg[i + 1];
     }
-    // still unknown: show the path relative to the repository root instead of lying
+
     std::wstring r;
     for (size_t i = 0; i < seg.size(); ++i) {
-        r += (i == 0) ? L"" : L"/";
+        if (i) r += L"/";
         r += seg[i];
     }
     return r;
@@ -420,7 +439,7 @@ std::wstring BranchFromUrl(const std::wstring& url, const std::wstring& repoRoot
 }
 
 // ------------------------------------------------------------------
-// per-VCS branch lookup
+// Git: .git may be a directory, or a file pointing at the real git dir
 // ------------------------------------------------------------------
 
 bool ResolveGitDir(const std::wstring& repoRoot, std::wstring& gitDir)
@@ -433,7 +452,6 @@ bool ResolveGitDir(const std::wstring& repoRoot, std::wstring& gitDir)
     }
     if (!PathExists(dotGit)) return false;
 
-    // worktree / submodule: .git is a file holding "gitdir: <path>"
     std::string content;
     if (!ReadFileBytes(dotGit, content)) return false;
     std::wstring line = Trim(ToWide(content));
@@ -448,8 +466,7 @@ bool ResolveGitDir(const std::wstring& repoRoot, std::wstring& gitDir)
     return true;
 }
 
-// A ".git" marker alone is not proof of a usable repository (half-copied or
-// broken checkouts exist), so Git counts only when its HEAD can be located.
+// A ".git" marker alone is not proof of a usable repository.
 bool GitHeadPath(const std::wstring& repoRoot, std::wstring& headPath)
 {
     std::wstring gitDir;
@@ -472,63 +489,133 @@ std::wstring GitBranch(const std::wstring& repoRoot)
     const std::wstring kTags = L"ref: refs/tags/";
     if (h.compare(0, kBranches.size(), kBranches) == 0) return h.substr(kBranches.size());
     if (h.compare(0, kTags.size(), kTags) == 0) return h.substr(kTags.size()) + L" (tag)";
-    if (h.compare(0, 5, L"ref: ") == 0) return h.substr(5);   // e.g. refs/remotes/...
+    if (h.compare(0, 5, L"ref: ") == 0) return h.substr(5);
     if (h.size() >= 7) return L"(" + h.substr(0, 7) + L" detached)";
     return std::wstring();
 }
 
-std::wstring SvnBranch(const std::wstring& repoRoot)
+// git config lives in the git dir, or in the shared "commondir" for worktrees
+bool ReadGitConfig(const std::wstring& repoRoot, std::wstring& text)
 {
-    std::wstring exe = FindSvnExe();
-    if (exe.empty()) return std::wstring();
+    text.clear();
+    std::wstring gitDir;
+    if (!ResolveGitDir(repoRoot, gitDir)) return false;
 
-    std::wstring cmd = L"\"" + exe + L"\" info --xml --non-interactive \"" + repoRoot + L"\"";
     std::string raw;
-    DWORD exitCode = (DWORD)-1;
-    if (!RunCapture(cmd, repoRoot, raw, kSvnTimeoutMs, &exitCode)) return std::wstring();
-    if (raw.empty()) return std::wstring();
+    if (ReadFileBytes(Join(gitDir, L"config"), raw)) {
+        text = ToWide(raw);
+        return !text.empty();
+    }
 
-    std::wstring xml = ToWide(raw);
-    std::wstring relUrl, url, reposRoot;
-    bool hasRel = ExtractElement(xml, L"relative-url", relUrl);
-    bool hasUrl = ExtractElement(xml, L"url", url);
-    ExtractElement(xml, L"root", reposRoot);
+    std::string commonRaw;
+    if (!ReadFileBytes(Join(gitDir, L"commondir"), commonRaw)) return false;
+    std::wstring common = Trim(ToWide(commonRaw));
+    if (common.empty()) return false;
+    const bool absolute = (common[0] == L'\\' || common[0] == L'/') ||
+                          (common.size() > 1 && common[1] == L':');
+    if (!absolute) common = Join(gitDir, common.c_str());
+    if (!ReadFileBytes(Join(common, L"config"), raw)) return false;
+    text = ToWide(raw);
+    return !text.empty();
+}
 
-    if (hasRel) return BranchFromRelative(relUrl);
-    if (hasUrl) return BranchFromUrl(url, reposRoot);
-    return std::wstring();
+std::wstring GitRemoteUrl(const std::wstring& repoRoot)
+{
+    std::wstring text;
+    if (!ReadGitConfig(repoRoot, text)) return std::wstring();
+
+    std::wstring sectionRemote;
+    std::wstring originUrl;
+    std::wstring firstUrl;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find(L'\n', pos);
+        if (e == std::wstring::npos) e = text.size();
+        std::wstring line = Trim(text.substr(pos, e - pos));
+        pos = e + 1;
+
+        if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+
+        if (line[0] == L'[') {
+            sectionRemote.clear();
+            // [remote "origin"]
+            if (line.compare(1, 7, L"remote ") == 0) {
+                size_t q1 = line.find(L'"');
+                size_t q2 = (q1 == std::wstring::npos) ? std::wstring::npos : line.find(L'"', q1 + 1);
+                if (q1 != std::wstring::npos && q2 != std::wstring::npos && q2 > q1 + 1)
+                    sectionRemote = line.substr(q1 + 1, q2 - q1 - 1);
+            }
+            continue;
+        }
+
+        if (sectionRemote.empty()) continue;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        if (Trim(line.substr(0, eq)) != L"url") continue;
+        std::wstring val = Trim(line.substr(eq + 1));
+        if (val.empty()) continue;
+        if (firstUrl.empty()) firstUrl = val;
+        if (sectionRemote == L"origin") originUrl = val;
+    }
+
+    return originUrl.empty() ? firstUrl : originUrl;
 }
 
 // ------------------------------------------------------------------
-// repository detection + cache
+// SVN: one `svn info --xml` per working copy, giving branch + remote url
 // ------------------------------------------------------------------
 
-struct RepoInfo {
-    int kind;               // 0 none, 1 svn, 2 git
-    std::wstring root;
-    std::wstring branch;
-    ULONGLONG stamp;
+void SvnInfo(const std::wstring& repoRoot, std::wstring& branch, std::wstring& remoteUrl)
+{
+    branch.clear();
+    remoteUrl.clear();
 
-    RepoInfo() : kind(0), stamp(0) {}
-};
+    std::wstring exe = FindSvnExe();
+    if (exe.empty()) return;
+
+    const std::wstring cmd = L"\"" + exe + L"\" info --xml --non-interactive \"" + repoRoot + L"\"";
+    Trace(L"svn.exe start root=" + repoRoot);
+
+    std::string raw;
+    DWORD exitCode = (DWORD)-1;
+    const bool ok = RunCapture(cmd, repoRoot, raw, kSvnTimeoutMs, &exitCode);
+    Trace(L"svn.exe done  root=" + repoRoot + L" ok=" + (ok ? L"1" : L"0") + L" bytes=" + std::to_wstring(raw.size()));
+    if (!ok || raw.empty()) return;
+
+    const std::wstring xml = ToWide(raw);
+    std::wstring relUrl, url, reposRoot;
+    const bool hasRel = ExtractElement(xml, L"relative-url", relUrl);
+    const bool hasUrl = ExtractElement(xml, L"url", url);
+    ExtractElement(xml, L"root", reposRoot);
+
+    remoteUrl = hasUrl ? url : std::wstring();
+    if (remoteUrl.empty() && !reposRoot.empty()) remoteUrl = reposRoot;
+    if (hasRel) branch = BranchFromRelative(relUrl);
+    else if (hasUrl) branch = BranchFromUrl(url, reposRoot);
+}
+
+// ------------------------------------------------------------------
+// repository detection
+// ------------------------------------------------------------------
 
 struct Repo {
-    int kind;
+    int kind;               // 0 none, 1 svn, 2 git
     std::wstring root;
+    Repo() : kind(0) {}
 };
 
 bool DetectRepo(const std::wstring& startDir, Repo& repo)
 {
     std::wstring cur = StripTrailingSep(startDir);
     for (;;) {
-        std::wstring svnDir = Join(cur, L".svn");
-        if (IsDirPath(svnDir)) {
+        if (IsDirPath(Join(cur, L".svn"))) {
             repo.kind = 1;
             repo.root = cur;
             return true;
         }
         std::wstring headPath;
-        if (GitHeadPath(cur, headPath)) {   // directory or worktree/submodule file
+        if (GitHeadPath(cur, headPath)) {
             repo.kind = 2;
             repo.root = cur;
             return true;
@@ -540,66 +627,209 @@ bool DetectRepo(const std::wstring& startDir, Repo& repo)
     return false;
 }
 
-RepoInfo ComputeInfo(const std::wstring& dir)
-{
-    RepoInfo info;
-    Repo repo;
-    repo.kind = 0;
-    if (DetectRepo(dir, repo)) {
-        info.kind = repo.kind;
-        info.root = repo.root;
-        info.branch = (repo.kind == 1) ? SvnBranch(repo.root) : GitBranch(repo.root);
-    }
-    info.stamp = GetTickCount64();
-    return info;
-}
+// ------------------------------------------------------------------
+// two-level cache
+//   g_dirs : directory                      -> repository root (cheap to build)
+//   g_roots: repository root                -> branch / url (one svn run)
+// ------------------------------------------------------------------
 
-std::mutex& CacheMutex()
+struct DirMark {
+    int kind;
+    std::wstring root;      // original case, empty when kind == 0
+    ULONGLONG stamp;
+    DirMark() : kind(0), stamp(0) {}
+};
+
+struct RootEntry {
+    int kind;
+    std::wstring root;
+    std::wstring branch;
+    std::wstring remoteUrl;
+    bool busy;
+    ULONGLONG stamp;
+    RootEntry() : kind(0), busy(false), stamp(0) {}
+};
+
+std::mutex& Mu()
 {
     static std::mutex m;
     return m;
 }
 
-std::unordered_map<std::wstring, RepoInfo>& CacheMap()
+std::condition_variable& Cv()
 {
-    static std::unordered_map<std::wstring, RepoInfo> c;
+    static std::condition_variable c;
     return c;
 }
 
-// Returns cached info, computing it when missing or when an earlier attempt
-// produced nothing and kRetryAfterMs has elapsed.
-RepoInfo GetInfo(const std::wstring& dir, int flags, bool& deferred)
+std::unordered_map<std::wstring, DirMark>& Dirs()
 {
-    deferred = false;
-    const std::wstring key = ToLower(dir);
+    static std::unordered_map<std::wstring, DirMark> d;
+    return d;
+}
 
+std::unordered_map<std::wstring, RootEntry>& Roots()
+{
+    static std::unordered_map<std::wstring, RootEntry> r;
+    return r;
+}
+
+bool DeferFirstHit()
+{
+    static const bool deferred = [] {
+        wchar_t buf[8] = { 0 };
+        DWORD n = GetEnvironmentVariableW(L"TCREPOBRANCH_DELAY", buf, 8);
+        return n > 0 && buf[0] == L'1';
+    }();
+    return deferred;
+}
+
+// Resolve (and cache) which repository a directory belongs to.
+bool GetDirMark(const std::wstring& dir, DirMark& out)
+{
+    const std::wstring key = ToLower(dir);
     {
-        std::lock_guard<std::mutex> lk(CacheMutex());
-        std::unordered_map<std::wstring, RepoInfo>& cache = CacheMap();
-        std::unordered_map<std::wstring, RepoInfo>::iterator it = cache.find(key);
-        if (it != cache.end()) {
-            const RepoInfo& e = it->second;
-            const bool empty = (e.kind == 0 || e.branch.empty());
-            if (!empty || (GetTickCount64() - e.stamp) <= kRetryAfterMs) return e;
-        } else if (flags & CONTENT_DELAYIFSLOW) {
-            // unknown directory and Total Commander allows a background retry
-            deferred = true;
-            return RepoInfo();
+        std::lock_guard<std::mutex> lk(Mu());
+        std::unordered_map<std::wstring, DirMark>& m = Dirs();
+        std::unordered_map<std::wstring, DirMark>::iterator it = m.find(key);
+        if (it != m.end()) {
+            // negative marks expire so a directory that becomes a working copy is noticed
+            if (it->second.kind != 0 || (GetTickCount64() - it->second.stamp) <= kRetryEmptyMs) {
+                out = it->second;
+                return true;
+            }
         }
     }
 
-    RepoInfo computed = ComputeInfo(dir);
+    Repo repo;
+    DetectRepo(dir, repo);
 
-    std::lock_guard<std::mutex> lk(CacheMutex());
-    std::unordered_map<std::wstring, RepoInfo>& cache = CacheMap();
-    if (cache.size() >= kMaxCacheEntries) cache.clear();
-    cache[key] = computed;
-    return computed;
+    DirMark mark;
+    mark.kind = repo.kind;
+    mark.root = repo.root;
+    mark.stamp = GetTickCount64();
+
+    std::lock_guard<std::mutex> lk(Mu());
+    std::unordered_map<std::wstring, DirMark>& m = Dirs();
+    if (m.size() >= kMaxDirs) m.clear();
+    m[key] = mark;
+    out = mark;
+    return true;
+}
+
+void ComputeRoot(const std::wstring& root, int kind, RootEntry& out)
+{
+    out = RootEntry();
+    out.kind = kind;
+    out.root = root;
+    out.busy = false;
+    out.stamp = GetTickCount64();
+    if (kind == 1) {
+        SvnInfo(root, out.branch, out.remoteUrl);
+    } else if (kind == 2) {
+        out.branch = GitBranch(root);
+        out.remoteUrl = GitRemoteUrl(root);
+    }
+}
+
+// Returns true when `out` holds a usable entry, false when the caller should
+// answer with a placeholder because another thread is already working on it.
+bool GetRootEntry(const DirMark& mark, int flags, RootEntry& out)
+{
+    const std::wstring key = ToLower(mark.root);
+
+    std::unique_lock<std::mutex> lk(Mu());
+    std::unordered_map<std::wstring, RootEntry>& m = Roots();
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::unordered_map<std::wstring, RootEntry>::iterator it = m.find(key);
+
+        if (it == m.end()) {
+            // First request for this working copy.
+            if ((flags & CONTENT_DELAYIFSLOW) && DeferFirstHit()) {
+                RootEntry busy;
+                busy.kind = mark.kind;
+                busy.root = mark.root;
+                busy.busy = true;
+                busy.stamp = GetTickCount64();
+                if (m.size() >= kMaxRoots) m.clear();
+                m[key] = busy;
+                lk.unlock();
+                return false;       // placeholder now, real value on the next call
+            }
+            RootEntry busy;
+            busy.kind = mark.kind;
+            busy.root = mark.root;
+            busy.busy = true;
+            busy.stamp = GetTickCount64();
+            if (m.size() >= kMaxRoots) m.clear();
+            m[key] = busy;
+            lk.unlock();
+
+            RootEntry computed;
+            ComputeRoot(mark.root, mark.kind, computed);
+
+            {
+                std::lock_guard<std::mutex> g(Mu());
+                Roots()[key] = computed;
+            }
+            Cv().notify_all();
+            out = computed;
+            return true;
+        }
+
+        RootEntry& s = it->second;
+        if (s.busy) {
+            const bool stale = (GetTickCount64() - s.stamp) > kBusyTimeoutMs;
+            if (!stale) {
+                if (flags & CONTENT_DELAYIFSLOW) return false;   // do not queue up
+                // A background call: wait for the owner instead of duplicating the work.
+                Cv().wait_for(lk, std::chrono::milliseconds(kWaitForOtherMs));
+                if (attempt < 2) continue;
+                return false;
+            }
+            s.busy = false;
+        }
+
+        const bool empty = s.branch.empty() && s.remoteUrl.empty();
+        if (!empty || (GetTickCount64() - s.stamp) <= kRetryEmptyMs) {
+            out = s;
+            return true;
+        }
+
+        s.busy = true;
+        s.stamp = GetTickCount64();
+        lk.unlock();
+
+        RootEntry computed;
+        ComputeRoot(mark.root, mark.kind, computed);
+        {
+            std::lock_guard<std::mutex> g(Mu());
+            Roots()[key] = computed;
+        }
+        Cv().notify_all();
+        out = computed;
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------
-// value formatting
+// field plumbing
 // ------------------------------------------------------------------
+
+const int kFieldCount = 4;
+
+std::wstring ValueOfField(const RootEntry& e, int fieldIndex)
+{
+    switch (fieldIndex) {
+    case 0: return e.branch;
+    case 1: return (e.kind == 1) ? L"SVN" : L"Git";
+    case 2: return e.root;
+    case 3: return e.remoteUrl;
+    default: return std::wstring();
+    }
+}
 
 int FormatWide(void* fieldValue, int maxlen, const std::wstring& s)
 {
@@ -622,46 +852,29 @@ int FormatAnsi(void* fieldValue, int maxlen, const std::wstring& s)
     return ft_string;
 }
 
-std::wstring ValueOfField(const RepoInfo& info, int fieldIndex)
-{
-    if (info.kind == 0) return std::wstring();
-    switch (fieldIndex) {
-    case 0: return info.branch;
-    case 1: return (info.kind == 1) ? L"SVN" : L"Git";
-    case 2: return info.root;
-    default: return std::wstring();
-    }
-}
+enum ResolveStatus { kResolved, kEmpty, kDelayed, kBadField };
 
-bool FieldIndexValid(int fieldIndex)
+ResolveStatus Resolve(const std::wstring& fileName, int fieldIndex, int flags, std::wstring& value)
 {
-    return fieldIndex >= 0 && fieldIndex <= 2;
-}
-
-int ResolveValue(const std::wstring& fileName, int fieldIndex, int flags,
-                 std::wstring& value, bool& needBackground)
-{
-    needBackground = false;
     value.clear();
+    if (fieldIndex < 0 || fieldIndex >= kFieldCount) return kBadField;
 
     const std::wstring dir = ContainerDir(fileName);
-    if (dir.empty()) return ft_fieldempty;
+    if (dir.empty()) return kEmpty;
 
-    bool deferred = false;
-    RepoInfo info = GetInfo(dir, flags, deferred);
-    if (deferred) {
-        needBackground = true;
+    DirMark mark;
+    if (!GetDirMark(dir, mark)) return kEmpty;
+    if (mark.kind == 0) return kEmpty;
+
+    RootEntry entry;
+    if (!GetRootEntry(mark, flags, entry)) {
         value = kPlaceholder;
-        return ft_delayed;
+        return kDelayed;
     }
-    value = ValueOfField(info, fieldIndex);
-    return value.empty() ? ft_fieldempty : ft_string;
-}
 
-// ------------------------------------------------------------------
-// marker so the plugin folder is recognisable in the TC plugin list
-// ------------------------------------------------------------------
-const char kPluginTag[] = "TCRepoBranch - SVN/Git branch columns for Total Commander";
+    value = ValueOfField(entry, fieldIndex);
+    return value.empty() ? kEmpty : kResolved;
+}
 
 } // namespace
 
@@ -673,8 +886,8 @@ extern "C" {
 
 int __stdcall ContentGetSupportedField(int FieldIndex, char* FieldName, char* Units, int maxlen)
 {
-    static const char* names[] = { "Branch", "RepoType", "RepoRoot" };
-    if (!FieldIndexValid(FieldIndex)) return ft_nomorefields;
+    static const char* names[kFieldCount] = { "Branch", "RepoType", "RepoRoot", "RemoteUrl" };
+    if (FieldIndex < 0 || FieldIndex >= kFieldCount) return ft_nomorefields;
     if (!FieldName || maxlen <= 0) return ft_nomorefields;
     strncpy_s(FieldName, (size_t)maxlen, names[FieldIndex], _TRUNCATE);
     if (Units && maxlen > 0) Units[0] = 0;
@@ -685,52 +898,45 @@ int __stdcall ContentGetValueW(WCHAR* FileName, int FieldIndex, int UnitIndex,
                                void* FieldValue, int maxlen, int flags)
 {
     (void)UnitIndex;
-    if (!FieldIndexValid(FieldIndex)) return ft_nosuchfield;
     if (!FileName) return ft_fieldempty;
 
     std::wstring value;
-    bool needBackground = false;
-    int status = ResolveValue(FileName, FieldIndex, flags, value, needBackground);
-    if (status == ft_delayed) {
-        FormatWide(FieldValue, maxlen, value);
-        return ft_delayed;
+    switch (Resolve(FileName, FieldIndex, flags, value)) {
+    case kBadField: return ft_nosuchfield;
+    case kEmpty:    return ft_fieldempty;
+    case kDelayed:  FormatWide(FieldValue, maxlen, value); return ft_delayed;
+    default:        return FormatWide(FieldValue, maxlen, value);
     }
-    if (status == ft_fieldempty) return ft_fieldempty;
-    return FormatWide(FieldValue, maxlen, value);
 }
 
 int __stdcall ContentGetValue(char* FileName, int FieldIndex, int UnitIndex,
                               void* FieldValue, int maxlen, int flags)
 {
     (void)UnitIndex;
-    if (!FieldIndexValid(FieldIndex)) return ft_nosuchfield;
     if (!FileName) return ft_fieldempty;
 
     std::wstring wideName = FromAnsi(FileName);
     if (wideName.empty()) return ft_fieldempty;
 
     std::wstring value;
-    bool needBackground = false;
-    int status = ResolveValue(wideName, FieldIndex, flags, value, needBackground);
-    if (status == ft_delayed) {
-        FormatAnsi(FieldValue, maxlen, value);
-        return ft_delayed;
+    switch (Resolve(wideName, FieldIndex, flags, value)) {
+    case kBadField: return ft_nosuchfield;
+    case kEmpty:    return ft_fieldempty;
+    case kDelayed:  FormatAnsi(FieldValue, maxlen, value); return ft_delayed;
+    default:        return FormatAnsi(FieldValue, maxlen, value);
     }
-    if (status == ft_fieldempty) return ft_fieldempty;
-    return FormatAnsi(FieldValue, maxlen, value);
 }
 
 void __stdcall ContentSetDefaultParams(ContentDefaultParamStruct* dps)
 {
-    if (!dps) return;
-    // nothing to configure yet; the env var TCREPOBRANCH_SVN covers svn.exe path
-    (void)kPluginTag;
+    (void)dps;
 }
 
 void __stdcall ContentPluginUnloading(void)
 {
-    std::lock_guard<std::mutex> lk(CacheMutex());
-    CacheMap().clear();
+    std::lock_guard<std::mutex> lk(Mu());
+    Dirs().clear();
+    Roots().clear();
 }
 
 } // extern "C"

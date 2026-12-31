@@ -20,3 +20,4 @@ CMakeUserPresets.json
 
 # temp verification workspaces
 _verify/
+_perf/
